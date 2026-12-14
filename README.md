@@ -1,13 +1,15 @@
 # DownloadGuard — 拦截静默下载 LSPosed 模块
 
-## 覆盖的下载链路（全部直接拦截，不弹窗、不放行）
-1. `DownloadManager.enqueue()` / `addCompletedDownload()` —— 系统下载
-2. `OkHttp` 的 `RealCall.execute()` / `enqueue(Callback)` —— App 自写下载
-3. `HttpURLConnection.getInputStream()` —— 原生网络，含 Content-Disposition / MIME 兜底
-4. `FileOutputStream` / `java.nio.file.Files.write` / `RandomAccessFile` —— 写危险后缀文件
-5. `WebView DownloadListener.onDownloadStart()` —— 网页内下载
+## 覆盖的下载链路（当前实际实现，直接拦截，不弹窗、不放行）
+1. `DownloadManager.enqueue()` —— 系统下载；命中后返回失败值 `-1`，不创建任何下载任务
+2. `WebView.setDownloadListener()` 代理 `DownloadListener.onDownloadStart()` —— 网页内下载；命中后直接取消回调，不启动系统下载
+3. `FileOutputStream` 构造函数（`File, boolean`、`String`、`String, boolean` 三个重载）—— 写危险后缀路径时替换为 App cache 目录下的无害临时文件
 
-命中规则直接取消调用或抛 IOException，下载不会完成。
+命中规则直接取消调用或替换写入路径，下载不会完成。
+
+当前未覆盖：`addCompletedDownload()`、OkHttp `RealCall.execute()/enqueue(Callback)`、`HttpURLConnection.getInputStream()`、`java.nio.file.Files.write()`、`RandomAccessFile`，以及 native（curl / 自写 socket）下载链路。
+系统下载（DownloadManager.enqueue）命中后直接让调用返回失败值（-1），**不创建任何下载任务**，因此没有任务可暂停或取消；WebView 下载回调命中后直接取消，不再启动系统下载。
+注意：`zygisk-dlguard` 分支只做 native 网络层连接拦截，拿不到 DownloadManager 任务 ID，不能执行暂停/取消任务；本能力在 master（LSPosed）分支实现。
 
 ## 安装
 1. GitHub Actions 编译完成后下载 `DownloadGuard-APK`

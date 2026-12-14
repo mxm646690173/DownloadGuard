@@ -9,9 +9,8 @@ import de.robv.android.xposed.callbacks.XC_LoadPackage;
 
 /**
  * 全部为"参数替换"式静默拦截，不抛任何异常，调用方不会崩溃：
- *   1. App 跳浏览器（ACTION_VIEW + http/https）→ Intent 换成打开桌面 Home
- *   2. App 唤起安装/打开方式弹窗 → Intent 换成打开桌面 Home
- *   3. DownloadManager.enqueue 下载 .apk → URL 换成无效地址
+ *   2. App 唤起安装/打开方式弹窗（含 CHOOSER 包裹）→ before 阶段 setResult 直接取消，不启动任何 Activity
+ *   3. DownloadManager.enqueue 下载 .apk → 取消调用，不创建下载任务
  *   4. FileOutputStream 写 .apk 文件 → 路径换成 App cache 下的无害临时文件
  *   5. SystemClock 开机时长 → 加固定随机偏移（每 App 每次开机固定，重启重随机）
  *
@@ -37,13 +36,11 @@ public class MainHook implements IXposedHookLoadPackage {
     }
 
     // ---------------------------------------------------------------- 静默下载拦截
-    // 两层"替换参数"式拦截，不抛异常，调用方走正常失败路径，不会崩溃：
-    //   1. DownloadManager.enqueue → URL 换成无效地址
+    // 两层拦截：系统下载直接取消（不建任务），文件写入替换路径；均不抛异常：
+    //   1. DownloadManager.enqueue → 让调用返回失败值 -1（不创建任何下载任务）
     //   2. FileOutputStream 构造（不限目录，.apk 等后缀即拦）→ 路径换成无效路径
-    private static final String SILENT_URL = "http://127.0.0.1:1/dl.silent";
-
     private static void hookDownloadSilent(XC_LoadPackage.LoadPackageParam lp, String pkg) {
-        // 1. DownloadManager.enqueue
+        // 1. DownloadManager.enqueue → 直接取消调用，不创建下载任务
         try {
             Class<?> dm = XposedHelpers.findClass("android.app.DownloadManager", lp.classLoader);
             XposedHelpers.findAndHookMethod(dm, "enqueue",
@@ -54,11 +51,8 @@ public class MainHook implements IXposedHookLoadPackage {
                             if (req == null) return;
                             String url = reqString(req);
                             if (isHttpApkUrl(url) || looksLikeApkUrl(url)) {
-                                LogUtil.log("BLOCK DownloadManager url=" + url + " pkg=" + pkg);
-                                try {
-                                    XposedHelpers.setObjectField(req, "mUri",
-                                            android.net.Uri.parse(SILENT_URL));
-                                } catch (Throwable ignored) { }
+                                LogUtil.log("BLOCK DownloadManager (no task) url=" + url + " pkg=" + pkg);
+                                p.setResult(-1L);   // -1=DownloadManager.enqueue 失败约定值，不创建任务
                             }
                         }
                     });
@@ -66,7 +60,7 @@ public class MainHook implements IXposedHookLoadPackage {
             LogUtil.log("DownloadManager hook skipped: " + t.getMessage());
         }
 
-        // 1.5 WebView 下载回调（静默替换 URL，不抛异常）。
+        // 1.5 WebView 下载回调（直接取消，不调用原监听器）。
         // 浏览器/内嵌页里由网页触发的下载走这条回调，之前删掉导致
         // 「appcenter/pkg 无后缀链接在浏览器内直接下载」漏网
         try {
@@ -90,9 +84,9 @@ public class MainHook implements IXposedHookLoadPackage {
                                                     ? args[2].toString() : "";
                                             if (looksLikeApkUrl(u) || isHttpApkUrl(u)
                                                     || isHttpApkUrl(disp)) {
-                                                LogUtil.log("BLOCK WebView dl url=" + u
+                                                LogUtil.log("BLOCK WebView dl (cancel) url=" + u
                                                         + " pkg=" + pkg);
-                                                args[0] = SILENT_URL;
+                                                return null;   // 不调用原 onDownloadStart，彻底取消
                                             }
                                         }
                                         try {
@@ -110,7 +104,7 @@ public class MainHook implements IXposedHookLoadPackage {
 
         // 2. 文件写入（不限目录，路径以危险后缀结尾即拦；换成 App 自己 cache 目录下的
         //    无害临时文件——该目录必然可写，构造不会抛 FileNotFoundException，不崩溃）
-        //    覆盖 File/String 两种构造重载（下载库两种都用）
+        //    覆盖 File, boolean / String / String, boolean 三种构造重载
         try {
             Class<?> fos = XposedHelpers.findClass("java.io.FileOutputStream", lp.classLoader);
             final String cacheDir = "/data/data/" + pkg + "/cache";
@@ -297,33 +291,20 @@ public class MainHook implements IXposedHookLoadPackage {
                     String data = it.getDataString();
                     String action = it.getAction();
                     boolean isView = "android.intent.action.VIEW".equals(action);
-                    boolean isInstallAction =
-                            "android.intent.action.INSTALL_PACKAGE".equals(action)
-                         || "android.intent.action.VIEW_DOWNLOADS".equals(action)
-                         || "android.intent.action.ACTION_INSTALL_PACKAGE".equals(action);
 
-                    boolean blocked = false;
-                    // 2. 安装唤起（会弹系统「打开方式选择」）→ 取消跳转
-                    if (isInstallAction || isApkIntent(it)) {
+                    // 安装唤起（含 ACTION_CHOOSER 包裹的 EXTRA_INTENT）→ 取消跳转
+                    boolean blocked = isInstallIntentChain(it);
+                    if (blocked) {
                         LogUtil.log("BLOCK install/open-with act=" + action
                                 + " data=" + data + " type=" + it.getType() + " pkg=" + pkg);
-                        blocked = true;
-                    }
-                    // 1. 跳浏览器打开网页 → 取消跳转
-                    else if (isView && isHttpUrl(data)) {
-                        LogUtil.log("BLOCK browser view url=" + data + " pkg=" + pkg);
-                        blocked = true;
                     }
 
                     if (blocked) {
-                        // 改写为打开桌面（Home）。Home 组件永远存在且能解析，
-                        // Intent 派发正常：调用方不崩、无 ActivityNotFoundException、
-                        // 系统 execStartActivity 返回真实 ActivityResult（不会因 null NPE）
-                        android.content.Intent home = new android.content.Intent(
-                                android.content.Intent.ACTION_MAIN);
-                        home.addCategory(android.content.Intent.CATEGORY_HOME);
-                        home.setFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK);
-                        p.args[i] = home;
+                        // before 阶段 setResult 直接短路 execStartActivity：
+                        // 原方法不执行，不启动 Home/安装器/浏览器，App 留在前台。
+                        // execStartActivity 返回对象类型 ActivityResult；
+                        // AOSP 正常路径也会返回 null，框架调用方按 null 安全处理。
+                        p.setResult(null);
                         return;
                     }
                 }
@@ -331,8 +312,8 @@ public class MainHook implements IXposedHookLoadPackage {
         };
         try {
             // 拦 Instrumentation.execStartActivity：所有 startActivity 的底层汇聚点。
-            // 命中时把 Intent 换成「打开桌面 Home」：组件必可解析、返回真实结果，
-            // 无 ActivityNotFoundException、无 NPE，调用方零崩溃。
+            // 命中时在 before 阶段 setResult 直接取消原调用：不启动 Activity、
+            // 不拉起 Home、不打开安装器/浏览器。
             Class<?> instr = XposedHelpers.findClass("android.app.Instrumentation", lp.classLoader);
             for (java.lang.reflect.Method m : instr.getDeclaredMethods()) {
                 if (!"execStartActivity".equals(m.getName())) continue;
@@ -341,6 +322,36 @@ public class MainHook implements IXposedHookLoadPackage {
         } catch (Throwable t) {
             LogUtil.log("startActivity hook skipped: " + t.getMessage());
         }
+    }
+
+    /** install action 或 APK intent；若外层是 ACTION_CHOOSER，递归检查 EXTRA_INTENT */
+    private static boolean isInstallIntentChain(android.content.Intent it) {
+        return isInstallIntentChain(it,
+                new java.util.IdentityHashMap<android.content.Intent, Boolean>(), 0);
+    }
+
+    private static boolean isInstallIntentChain(android.content.Intent it,
+            java.util.IdentityHashMap<android.content.Intent, Boolean> seen, int depth) {
+        if (it == null || depth > 8) return false;
+        if (seen.put(it, Boolean.TRUE) != null) return false;
+
+        String action = it.getAction();
+        if ("android.intent.action.INSTALL_PACKAGE".equals(action)
+                || "android.intent.action.VIEW_DOWNLOADS".equals(action)
+                || "android.intent.action.ACTION_INSTALL_PACKAGE".equals(action)
+                || isApkIntent(it)) return true;
+
+        if (!"android.intent.action.CHOOSER".equals(action)) return false;
+
+        Object extra;
+        try {
+            android.os.Bundle extras = it.getExtras();
+            extra = extras != null ? extras.get(android.content.Intent.EXTRA_INTENT) : null;
+        } catch (Throwable ignored) {
+            return false;
+        }
+        if (!(extra instanceof android.content.Intent)) return false;
+        return isInstallIntentChain((android.content.Intent) extra, seen, depth + 1);
     }
 
     /** data 带 .apk 等后缀，或 MIME 声明为安装包 */
